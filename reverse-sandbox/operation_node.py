@@ -149,15 +149,55 @@ class TerminalNode():
         return modifiers
 
     def terminal_convert_function(self, convert_fn, infile, sandbox_data, keep_builtin_filters):
-        if self.inline_modifier:
-            if not self.inline_modifier.policy_op_idx:
-                self.db_modifiers[self.INLINE_MODIFIERS].append(self.get_modifier(self.inline_modifier.id, 'id'))
-                self.ss = sandbox_filter.convert_modifier_callback(infile, sandbox_data, self.inline_modifier.id, self.inline_modifier.argument)
-            else:
-                self.operation_name = sandbox_data.sb_ops[self.inline_modifier.policy_op_idx]
-                # self.inline_operation_node = sandbox_data.operation_nodes[sandbox_data.policies[self.inline_modifier.argument]]
+        format_version = getattr(self, 'format_version', 18)
 
-        self.db_modifiers[self.FLAGS_MODIFIERS].extend(self.get_modifiers_by_flag(self.modifier.flags))
+        if format_version >= 18:
+            # iOS 18+: use convert_modifier_callback and get_modifiers_by_flag
+            if self.inline_modifier:
+                if not self.inline_modifier.policy_op_idx:
+                    self.db_modifiers[self.INLINE_MODIFIERS].append(self.get_modifier(self.inline_modifier.id, 'id'))
+                    self.ss = sandbox_filter.convert_modifier_callback(infile, sandbox_data, self.inline_modifier.id, self.inline_modifier.argument)
+                else:
+                    idx = self.inline_modifier.policy_op_idx
+                    if idx < len(sandbox_data.sb_ops):
+                        self.operation_name = sandbox_data.sb_ops[idx]
+                    else:
+                        logger.warning(
+                            "policy_op_idx %d out of range (sb_ops has %d entries), using placeholder",
+                            idx, len(sandbox_data.sb_ops),
+                        )
+                        self.operation_name = f"unknown-op-{idx}"
+
+            if self.modifier:
+                self.db_modifiers[self.FLAGS_MODIFIERS].extend(self.get_modifiers_by_flag(self.modifier.flags))
+        else:
+            # iOS 16/17: use get_filter_arg_string_by_offset_no_skip and single db_modifier
+            # Ensure sandbox_filter globals are set (base_addr may not be set yet if
+            # this terminal is processed before any non-terminal)
+            sandbox_filter.base_addr = sandbox_data.base_addr
+            sandbox_filter.regex_list = sandbox_data.regex_list
+            sandbox_filter.global_vars = sandbox_data.global_vars
+            if self.inline_modifier:
+                if not self.inline_modifier.policy_op_idx:
+                    self.db_modifiers[self.INLINE_MODIFIERS].append(self.get_modifier(self.inline_modifier.id, 'id'))
+                    self.ss = get_filter_arg_string_by_offset_no_skip(infile, self.inline_modifier.argument)
+                else:
+                    idx = self.inline_modifier.policy_op_idx
+                    if idx < len(sandbox_data.sb_ops):
+                        self.operation_name = sandbox_data.sb_ops[idx]
+                    else:
+                        logger.warning(
+                            "policy_op_idx %d out of range (sb_ops has %d entries), using placeholder",
+                            idx, len(sandbox_data.sb_ops),
+                        )
+                        self.operation_name = f"unknown-op-{idx}"
+                    if hasattr(sandbox_data, 'policies') and sandbox_data.policies is not None:
+                        arg = self.inline_modifier.argument
+                        if arg < len(sandbox_data.policies):
+                            policy_idx = sandbox_data.policies[arg]
+                            if policy_idx < len(sandbox_data.operation_nodes):
+                                self.inline_operation_node = sandbox_data.operation_nodes[policy_idx]
+
         self.parsed = True
 
     def convert_filter(self, convert_fn, f, sandbox_data, keep_builtin_filters):
@@ -546,9 +586,10 @@ class OperationNode():
     OPERATION_NODE_TYPE_TERMINAL = 0x01
 
 
-    def __init__(self, offset, raw):
+    def __init__(self, offset, raw, format_version=18):
         self.offset = offset
         self.raw = raw
+        self.format_version = format_version
         self.type = None
         self.terminal = None
         self.non_terminal = None
@@ -563,21 +604,34 @@ class OperationNode():
         # end node        
         self.terminal = TerminalNode()
         self.terminal.parent = self
+        self.terminal.format_version = self.format_version
 
-        self.terminal.type = self.raw[1] & 1
-        
-        self.terminal.modifier_flags = self.raw[1] | (self.raw[2] << 8) | (self.raw[3] << 16)
-        self.terminal.action_inline = self.terminal.modifier_flags & 0x800000 != 0
+        if self.format_version >= 18:
+            # iOS 18+: 24-bit modifier_flags, always create Modifier(4 params)
+            self.terminal.type = self.raw[1] & 1
 
-        if self.terminal.action_inline:
-            self.terminal.inline_modifier = InlineModifier(self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
+            self.terminal.modifier_flags = self.raw[1] | (self.raw[2] << 8) | (self.raw[3] << 16)
+            self.terminal.action_inline = self.terminal.modifier_flags & 0x800000 != 0
 
-        self.terminal.modifier = Modifier(self.terminal.modifier_flags, self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
-        # if self.terminal.modifier_flags == 0x1000:
-        if self.raw[2] & 16:
-            self.terminal.type = self.terminal.TERMINAL_NODE_TYPE_AUTOBOX
-        if self.raw[2] & 4:
-            self.terminal.type = self.terminal.TERMINAL_NODE_TYPE_DELEGATE
+            if self.terminal.action_inline:
+                self.terminal.inline_modifier = InlineModifier(self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
+
+            self.terminal.modifier = Modifier(self.terminal.modifier_flags, self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
+
+            if self.raw[2] & 16:
+                self.terminal.type = self.terminal.TERMINAL_NODE_TYPE_AUTOBOX
+            if self.raw[2] & 4:
+                self.terminal.type = self.terminal.TERMINAL_NODE_TYPE_DELEGATE
+        else:
+            # iOS 16/17: 16-bit modifier_flags, conditional InlineModifier or Modifier(3 params)
+            self.terminal.type = self.raw[1] & 0x01
+            self.terminal.modifier_flags = self.raw[2] + (self.raw[3] << 8)
+            self.terminal.action_inline = self.terminal.modifier_flags & 0x8000 != 0
+
+            if self.terminal.action_inline:
+                self.terminal.inline_modifier = InlineModifier(self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
+            else:
+                self.terminal.modifier = Modifier(0, self.raw[4], self.raw[5], self.raw[6] + (self.raw[7] << 8))
 
 
     def parse_non_terminal(self):
@@ -599,8 +653,14 @@ class OperationNode():
     def convert_filter(self, convert_fn, f, sandbox_data, keep_builtin_filters):
         if self.is_non_terminal():
             self.non_terminal.convert_filter(convert_fn, f, sandbox_data, keep_builtin_filters)
-        elif self.terminal:
-            self.terminal.convert_filter(self.terminal.terminal_convert_function, f, sandbox_data, keep_builtin_filters)
+        elif self.format_version >= 18:
+            # iOS 18+: convert all terminals
+            if self.terminal:
+                self.terminal.convert_filter(self.terminal.terminal_convert_function, f, sandbox_data, keep_builtin_filters)
+        else:
+            # iOS 16/17: only convert terminals with action_inline
+            if self.terminal and self.terminal.action_inline:
+                self.terminal.convert_filter(self.terminal.terminal_convert_function, f, sandbox_data, keep_builtin_filters)
 
     def str_debug(self):
         ret = "(%02x) " % (self.offset)
@@ -661,19 +721,19 @@ def has_been_processed(node):
     return node in processed_nodes
 
 
-def build_operation_node(raw, index):
-    node = OperationNode(index, raw)
+def build_operation_node(raw, index, format_version=18):
+    node = OperationNode(index, raw, format_version)
     node.parse_raw()
     return node
 
 
-def build_operation_nodes(f, num_operation_nodes):
+def build_operation_nodes(f, num_operation_nodes, format_version=18):
     operation_nodes = []
     cache = {}
 
     for i in range(num_operation_nodes):
         raw = struct.unpack("<8B", f.read(8))
-        operation_nodes.append(build_operation_node(raw, i))
+        operation_nodes.append(build_operation_node(raw, i, format_version))
         cache[operation_nodes[-1].offset] = operation_nodes[-1]
 
     
@@ -746,7 +806,32 @@ def build_operation_node_graph(node, default_node):
         if not parent_node:
             g[current_node]["type"].add("start")
 
-        if default_node.terminal.is_deny():
+        # Skip terminal nodes that got added to the processing queue
+        if not current_node.non_terminal:
+            continue
+
+        _effective_terminal = default_node.terminal
+        if not _effective_terminal:
+            # Walk unmatch chain to find effective terminal
+            _cur = default_node
+            _visited = set()
+            while _cur and id(_cur) not in _visited:
+                _visited.add(id(_cur))
+                if _cur.terminal:
+                    _effective_terminal = _cur.terminal
+                    break
+                if _cur.non_terminal and _cur.non_terminal.unmatch:
+                    _cur = _cur.non_terminal.unmatch
+                else:
+                    break
+
+        _default_is_deny = _effective_terminal.is_deny() if _effective_terminal else True
+        _default_is_allow = (not _default_is_deny) and (_effective_terminal.is_allow() if _effective_terminal else False)
+        # For non-standard default types (autobox, delegate), treat as deny
+        if not _default_is_deny and not _default_is_allow:
+            _default_is_deny = True
+
+        if _default_is_deny:
             # In case of non-terminal match and deny as unmatch, add match to path.
             if current_node.non_terminal.is_non_terminal_deny():
                 ong_add_to_path(g, current_node, parent_node, nodes_to_process)
@@ -774,7 +859,10 @@ def build_operation_node_graph(node, default_node):
             # In case of allow as match and deny as unmatch, end match path (completely).
             elif current_node.non_terminal.is_allow_deny():
                 ong_end_path(g, current_node, parent_node, nodes_to_process)
-        elif default_node.terminal.is_allow():
+            else:
+                # Unhandled combination (e.g., autobox/delegate terminals) - treat conservatively
+                logger.warning("Unhandled node combination in deny-default branch, skipping node at offset 0x%x", current_node.offset)
+        elif _default_is_allow:
             # In case of non-terminal match and deny as unmatch, do a not (reverse), end match path and add unmatch to parent path.
             if current_node.non_terminal.is_non_terminal_deny():
                 ong_mark_not(g, current_node, parent_node, nodes_to_process)
@@ -802,6 +890,9 @@ def build_operation_node_graph(node, default_node):
             elif current_node.non_terminal.is_allow_deny():
                 ong_mark_not(g, current_node, parent_node, nodes_to_process)
                 ong_end_path(g, current_node, parent_node, nodes_to_process)
+            else:
+                # Unhandled combination (e.g., autobox/delegate terminals) - treat conservatively
+                logger.warning("Unhandled node combination in allow-default branch, skipping node at offset 0x%x", current_node.offset)
         else:
             raise RuntimeError('terminal is neither deny or allow')
 

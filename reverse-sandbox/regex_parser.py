@@ -36,6 +36,8 @@ def parse_any_character(i, regex_list):
         )
 
 def parse_jump_forward(re, i, regex_list):
+    if i+2 >= len(re):
+        return i
     jump_to = re[i+1] + (re[i+2] << 8)
     regex_list.append({
         "pos": i-6,
@@ -45,6 +47,8 @@ def parse_jump_forward(re, i, regex_list):
     return i + 2
 
 def parse_jump_backward(re, i, regex_list):
+    if i+2 >= len(re):
+        return i
     jump_to = re[i+1] + (re[i+2] << 8)
     regex_list.append({
         "pos": i-6,
@@ -62,8 +66,15 @@ def parse_character_class(re, i, regex_list):
     values = []
     value = "["
     for j in range(0, num):
-        values.append(re[i+2*j])
-        values.append(re[i+2*j+1])
+        idx_lo = i+2*j
+        idx_hi = i+2*j+1
+        if idx_hi >= len(re):
+            break
+        values.append(re[idx_lo])
+        values.append(re[idx_hi])
+    if not values:
+        regex_list.append({"pos": i-6, "type": "character", "value": "."})
+        return i + 2 * num - 1
     first = values[0]
     last = values[2*num-1]
     # In case of excludes.

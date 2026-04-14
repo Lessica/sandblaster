@@ -1656,6 +1656,18 @@ def convert_filter_callback(f, sandbox_data, keep_builtin_filters_arg, filter_id
     regex_list = sandbox_data.regex_list
     base_addr = sandbox_data.base_addr
 
+    # In iOS 16.0-16.2 (format_version=15), entitlement-related filters store
+    # the filter argument as an index into the policies/entitlements table rather
+    # than a direct string data offset.  Resolve the indirection here so that
+    # the downstream arg_process_fn receives the actual string data offset.
+    _ENTITLEMENT_FILTER_IDS = {0x3f, 0x42, 0x56, 0x57, 0x58}
+    if (getattr(sandbox_data, 'format_version', 18) == 15
+            and filter_id in _ENTITLEMENT_FILTER_IDS
+            and hasattr(sandbox_data, 'policies')
+            and sandbox_data.policies
+            and filter_arg < len(sandbox_data.policies)):
+        filter_arg = sandbox_data.policies[filter_arg]
+
     if not Filters.exists(filter_id):
         logger.warn("filter_id {} not in keys".format(filter_id))
         return (None, None)

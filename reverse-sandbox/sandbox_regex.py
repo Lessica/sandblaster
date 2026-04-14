@@ -212,13 +212,18 @@ class Graph():
                 if next2:
                     self.graph_dict[node].append(next2)
 
-    def get_character_nodes(self, node):
+    def get_character_nodes(self, node, _visited=None):
+        if _visited is None:
+            _visited = set()
+        if id(node) in _visited:
+            return []
+        _visited.add(id(node))
         node_list = []
         for next in self.graph_dict[node]:
             if next.is_type_character() or next.is_type_end():
                 node_list.append(next)
             else:
-                node_list = list(set(node_list).union(self.get_character_nodes(next)))
+                node_list = list(set(node_list).union(self.get_character_nodes(next, _visited)))
         return node_list
 
     def find_node_type_jump(self, current_node, node, backup_dict):
@@ -443,6 +448,10 @@ def create_regex_list(re):
 
     regex_list = []
 
+    if len(re) < 6:
+        logger.warning("regex too short (%d bytes), skipping", len(re))
+        return regex_list
+
     logger.debug("re.type: 0x%x", ((re[0] >> 24) + (re[1] >> 16) + (re[2] >> 8) + re[3]))
     logger.debug("re.length: 0x%x", (re[4] + (re[5] >> 8)))
 
@@ -460,15 +469,21 @@ def parse_regex(re):
     standard ASCII characters and metacharacters such as ^, $, +, *, etc.
     """
 
-    regex_list = create_regex_list(re)
-    g = Graph()
-    g.fill_from_regex_list(regex_list)
-    g.reduce()
-    g.convert_to_canonical()
-    g.simplify()
-    g.combine_start_end_nodes()
-    logger.debug(g)
-    return g.regex
+    try:
+        regex_list = create_regex_list(re)
+        if not regex_list:
+            return []
+        g = Graph()
+        g.fill_from_regex_list(regex_list)
+        g.reduce()
+        g.convert_to_canonical()
+        g.simplify()
+        g.combine_start_end_nodes()
+        logger.debug(g)
+        return g.regex
+    except Exception as e:
+        logger.warning("Failed to parse regex (len=%d): %s", len(re), e)
+        return []
     #return [ g.unified_regex ]
 
 
